@@ -18,8 +18,7 @@ app.use(
 app.use(express.json());
 
 // ============================================================
-// PayHero 配置映射（替代原来的 Paystack keyMap）
-// 每个 tenant 对应一组 PayHero 凭据
+// PayHero configuration map (replaces Paystack keyMap)
 // ============================================================
 const payheroConfigMap = {
   tenant_app_kibet: {
@@ -48,7 +47,6 @@ const payheroConfigMap = {
   },
 };
 
-// 默认配置（兜底）
 const DEFAULT_PAYHERO = {
   authToken: process.env.PAYHERO_AUTH_TOKEN,
   channelId: process.env.PAYHERO_CHANNEL_ID,
@@ -59,8 +57,7 @@ function getPayheroConfig(appId) {
 }
 
 // ============================================================
-// 状态映射（保持前端预期不变）
-// PayHero 返回的状态与 Paystack 不同，需要映射到前端认识的状态
+// Status mapping (keeps frontend contract unchanged)
 // ============================================================
 const STATUS_MESSAGES = {
   abandoned: {
@@ -127,20 +124,130 @@ const STATUS_MESSAGES = {
   },
 };
 
-// PayHero 状态 → 前端兼容状态
+// PayHero status -> frontend-compatible status
 function mapPayheroStatus(payheroStatus) {
   if (!payheroStatus) return "pending";
   const s = String(payheroStatus).toUpperCase();
   if (s === "SUCCESS" || s === "COMPLETED" || s === "PAID") return "success";
   if (s === "FAILED" || s === "CANCELLED" || s === "REVERSED") return "failed";
   if (s === "QUEUED" || s === "PENDING" || s === "PROCESSING") return "queued";
+  if (s === "ONGOING" || s === "PAY_OFFLINE") return "ongoing";
   return "pending";
 }
 
 // ============================================================
-// 初始化支付（原 /api/initialize）
-// Paystack: POST https://api.paystack.co/charge
-// PayHero:  POST https://backend.payhero.co.ke/api/v2/payments
+// Helper: extract a usable reference from PayHero responses.
+// PayHero may nest fields under `data`, or return them at top level.
+// ============================================================
+function extractReference(body) {
+  if (!body || typeof body !== "object") return null;
+  const inner = body.data && typeof body.data === "object" ? body.data : {};
+  return (
+    inner.reference ||
+    inner.Reference ||
+    inner.CheckoutRequestID ||
+    inner.checkout_request_id ||
+    inner.transaction_reference ||
+    body.reference ||
+    body.Reference ||
+    body.CheckoutRequestID ||
+    body.checkout_request_id ||
+    body.transaction_reference ||
+    null
+  );
+}
+
+// Helper: extract status from PayHero responses (top-level or nested)
+function extractRawStatus(body) {
+  if (!body || typeof body !== "object") return null;
+  const inner = body.data && typeof body.data === "object" ? body.data : {};
+  return (
+    inner.status ||
+    inner.transaction_status ||
+    inner.Status ||
+    body.status ||
+    body.transaction_status ||
+    body.Status ||
+    null
+  );
+}
+
+// Helper: extract message from PayHero responses
+function extractMessage(body) {
+  if (!body || typeof body !== "object") return "";
+  const inner = body.data && typeof body.data === "object" ? body.data : {};
+  return (
+    inner.message ||
+    inner.gateway_response ||
+    body.message ||
+    body.gateway_response ||
+    ""
+  );
+}
+
+// ============================================================
+// PayHero transaction status query.
+// PayHero's status endpoint path varies by account/version.
+// We try the documented variants in order until one works.
+// ============================================================
+async function queryPayheroStatus(reference, config) {
+  const headers = {
+    Authorization: config.authToken,
+    "Content-Type": "application/json",
+  };
+
+  const attempts = [
+    {
+      method: "get",
+      url: `https://backend.payhero.co.ke/api/v2/transaction-status?reference=${encodeURIComponent(
+        reference
+      )}`,
+      config: { headers, timeout: 15000 },
+    },
+    {
+      method: "post",
+      url: "https://backend.payhero.co.ke/api/v2/transactions/status",
+      data: { reference },
+      config: { headers, timeout: 15000 },
+    },
+    {
+      method: "get",
+      url: `https://backend.payhero.co.ke/api/v2/transactions/${encodeURIComponent(
+        reference
+      )}`,
+      config: { headers, timeout: 15000 },
+    },
+  ];
+
+  let lastError = null;
+  for (const attempt of attempts) {
+    try {
+      const response =
+        attempt.method === "get"
+          ? await axios.get(attempt.url, attempt.config)
+          : await axios.post(attempt.url, attempt.data, attempt.config);
+
+      // If PayHero returns a body we can interpret, accept it.
+      if (response && response.data) {
+        return response;
+      }
+    } catch (err) {
+      lastError = err;
+      // If the endpoint returned 404/405, try the next variant.
+      // For other errors (auth, network), stop and surface the error.
+      const status = err.response && err.response.status;
+      if (status === 404 || status === 405) {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastError || new Error("Unable to query PayHero transaction status");
+}
+
+// ============================================================
+// Initialize payment (replaces Paystack /charge)
 // ============================================================
 app.post("/api/initialize", async (req, res) => {
   const {
@@ -170,146 +277,147 @@ app.post("/api/initialize", async (req, res) => {
     });
   }
 
+  // Format phone number for PayHero (2547XXXXXXXX)
+  let formattedPhone = phone
+    .toString()
+    .replace(/\s+/g, "")
+    .replace(/[-()]/g, "");
+
+  if (formattedPhone.startsWith("+254")) {
+    formattedPhone = formattedPhone.slice(1);
+  } else if (formattedPhone.startsWith("0")) {
+    formattedPhone = "254" + formattedPhone.slice(1);
+  } else if (!formattedPhone.startsWith("254")) {
+    formattedPhone = "254" + formattedPhone;
+  }
+
+  const mpesaPhoneRegex = /^254[17]\d{8}$/;
+  if (!mpesaPhoneRegex.test(formattedPhone)) {
+    return res.status(400).json({
+      success: false,
+      message:
+        "Invalid Kenyan M-Pesa number. Use +2547XXXXXXXX or +2541XXXXXXXX",
+    });
+  }
+
+  const config = getPayheroConfig(appId);
+
+  if (!config.authToken || !config.channelId) {
+    return res.status(500).json({
+      success: false,
+      message: "Payment configuration missing for this tenant",
+    });
+  }
+
+  // PayHero STK Push payload
+  const payheroPayload = {
+    amount: Math.round(amountNum),
+    phone_number: formattedPhone,
+    channel_id: Number(config.channelId),
+    provider: "m-pesa",
+    external_reference:
+      userId || `INV-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    customer_name: "Customer",
+  };
+
+  // PayHero requires a callback_url for webhook notifications.
+  // Only include it if configured, so we don't break accounts that
+  // don't use webhooks.
+  if (process.env.PAYHERO_CALLBACK_URL) {
+    payheroPayload.callback_url = process.env.PAYHERO_CALLBACK_URL;
+  }
+
+  console.log("PayHero payload:", JSON.stringify(payheroPayload, null, 2));
+
+  let response;
   try {
-    // 格式化手机号：PayHero 接受 2547XXXXXXXX 或 07XXXXXXXX
-    let formattedPhone = phone
-      .toString()
-      .replace(/\s+/g, "")
-      .replace(/[-()]/g, "");
-
-    if (formattedPhone.startsWith("+254")) {
-      formattedPhone = formattedPhone.slice(1); // +254... → 254...
-    } else if (formattedPhone.startsWith("0")) {
-      formattedPhone = "254" + formattedPhone.slice(1);
-    } else if (!formattedPhone.startsWith("254")) {
-      formattedPhone = "254" + formattedPhone;
-    }
-
-    const mpesaPhoneRegex = /^254[17]\d{8}$/;
-    if (!mpesaPhoneRegex.test(formattedPhone)) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "Invalid Kenyan M-Pesa number. Use +2547XXXXXXXX or +2541XXXXXXXX",
-      });
-    }
-
-    const config = getPayheroConfig(appId);
-
-    if (!config.authToken || !config.channelId) {
-      return res.status(500).json({
-        success: false,
-        message: "Payment configuration missing for this tenant",
-      });
-    }
-
-    // PayHero STK Push payload
-    const payheroPayload = {
-      amount: Math.round(amountNum), // PayHero 使用 KES 整数
-      phone_number: formattedPhone,
-      channel_id: config.channelId,
-      provider: "m-pesa",
-      external_reference:
-        userId || `INV-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      customer_name: email, // 可选
-    };
-
-    console.log("PayHero payload:", JSON.stringify(payheroPayload, null, 2));
-
-    const response = await axios.post(
+    // IMPORTANT: use validateStatus so PayHero's non-2xx responses do
+    // NOT throw. PayHero is known to return 4xx/5xx AFTER dispatching
+    // the STK push. If we throw here, the frontend gets a 500 even
+    // though the user already received the M-Pesa prompt.
+    response = await axios.post(
       "https://backend.payhero.co.ke/api/v2/payments",
       payheroPayload,
       {
         headers: {
-          Authorization: config.authToken, // 已经是 "Basic xxxxx" 格式
+          Authorization: config.authToken,
           "Content-Type": "application/json",
         },
-        timeout: 30000,
+        timeout: 60000,
+        validateStatus: () => true,
       }
     );
-
-    console.log("PayHero response:", JSON.stringify(response.data, null, 2));
-
-    const data = response.data;
-    const reference = data.reference || data.CheckoutRequestID;
-    const mappedStatus = mapPayheroStatus(data.status);
-    const statusInfo = STATUS_MESSAGES[mappedStatus] || STATUS_MESSAGES.pending;
-
-    const responseData = {
-      success: true,
-      message: statusInfo.message,
-      reference: reference,
-      status: mappedStatus, // 前端看到的是映射后的状态
-      display_text: data.message || data.status,
-      gateway_response: data.message || "",
-      status_icon: statusInfo.icon,
-      status_color: statusInfo.color,
-      user_action: statusInfo.userAction,
-      requires_authorization: false, // PayHero STK Push 直接弹窗，无需额外授权步骤
-      requires_otp: false,
+  } catch (err) {
+    // Network error / timeout. STK may or may not have been sent.
+    console.error("=== PAYHERO NETWORK/TIMEOUT ERROR ===", err.message);
+    return res.status(502).json({
+      success: false,
+      message:
+        "Payment gateway did not respond in time. Check your phone for the M-Pesa prompt before retrying.",
+      error_type: "gateway_timeout",
       timestamp: new Date().toISOString(),
-      data: {
-        phone: formattedPhone,
-        amount: amountNum,
-        currency: "KES",
-        provider: "mpesa",
-      },
-    };
-
-    res.status(200).json(responseData);
-  } catch (error) {
-    console.error("=== PAYMENT INITIALIZATION ERROR ===");
-
-    if (error.response) {
-      console.error("PayHero error:", error.response.data);
-      const payheroError = error.response.data;
-      let userMessage = "Payment initialization failed. Please try again.";
-      let errorType = "payment_error";
-
-      if (payheroError.message) {
-        if (
-          payheroError.message.toLowerCase().includes("phone") ||
-          payheroError.message.toLowerCase().includes("msisdn")
-        ) {
-          userMessage =
-            "Invalid phone number format. Please use +2547XXXXXXXX or 07XXXXXXXX.";
-          errorType = "phone_format_error";
-        } else if (payheroError.message.toLowerCase().includes("amount")) {
-          userMessage = "Invalid amount. Minimum amount is KES 10.";
-          errorType = "amount_error";
-        } else {
-          userMessage = payheroError.message;
-        }
-      }
-
-      res.status(500).json({
-        success: false,
-        message: userMessage,
-        error_type: errorType,
-        payhero_error: payheroError,
-        timestamp: new Date().toISOString(),
-      });
-    } else if (error.request) {
-      res.status(500).json({
-        success: false,
-        message: "No response from payment gateway. Please try again.",
-        error_type: "gateway_timeout",
-        timestamp: new Date().toISOString(),
-      });
-    } else {
-      res.status(500).json({
-        success: false,
-        message: "Network error. Please check your connection and try again.",
-        error_type: "network_error",
-        timestamp: new Date().toISOString(),
-      });
-    }
+    });
   }
+
+  const body = response.data || {};
+  console.log("PayHero raw response (HTTP " + response.status + "):");
+  console.log(JSON.stringify(body, null, 2));
+
+  // Try hard to extract a reference from anywhere in the body.
+  const reference = extractReference(body);
+
+  // If we have a reference, the STK push was almost certainly dispatched.
+  // Return 200 so the frontend can poll — even if PayHero's HTTP status
+  // was non-2xx or the body said success:false.
+  if (!reference) {
+    // No reference at all. Surface a useful error.
+    const httpStatus = response.status >= 400 ? 502 : 500;
+    const msg =
+      extractMessage(body) ||
+      body.error ||
+      "Payment gateway did not return a reference";
+    console.error("=== PAYHERO INITIALIZATION FAILED (no reference) ===", msg);
+    return res.status(httpStatus).json({
+      success: false,
+      message: msg,
+      error_type: "no_reference",
+      payhero_response: body,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  const rawStatus = extractRawStatus(body);
+  const mappedStatus = mapPayheroStatus(rawStatus || "QUEUED");
+  const statusInfo = STATUS_MESSAGES[mappedStatus] || STATUS_MESSAGES.pending;
+  const message = extractMessage(body) || statusInfo.message;
+
+  const responseData = {
+    success: true,
+    message,
+    reference,
+    status: mappedStatus,
+    display_text: message,
+    gateway_response: message,
+    status_icon: statusInfo.icon,
+    status_color: statusInfo.color,
+    user_action: statusInfo.userAction,
+    requires_authorization: false,
+    requires_otp: false,
+    timestamp: new Date().toISOString(),
+    data: {
+      phone: formattedPhone,
+      amount: amountNum,
+      currency: "KES",
+      provider: "mpesa",
+    },
+  };
+
+  console.log("Returning to frontend:", JSON.stringify(responseData, null, 2));
+  return res.status(200).json(responseData);
 });
 
 // ============================================================
-// 交易验证（原 /api/verify/:reference）
-// PayHero 查询交易状态
+// Transaction verification (replaces Paystack /verify/:reference)
 // ============================================================
 app.get("/api/verify/:reference", async (req, res) => {
   const { reference } = req.params;
@@ -325,49 +433,56 @@ app.get("/api/verify/:reference", async (req, res) => {
     });
   }
 
+  const config = getPayheroConfig(appId);
+  if (!config.authToken) {
+    return res.status(500).json({
+      success: false,
+      message: "Payment configuration missing for this tenant",
+    });
+  }
+
   try {
-    const config = getPayheroConfig(appId);
+    const response = await queryPayheroStatus(reference, config);
+    const body = response.data || {};
+    console.log("Verification response:", JSON.stringify(body, null, 2));
 
-    // PayHero 交易状态查询端点
-    const response = await axios.get(
-      `https://backend.payhero.co.ke/api/v2/transactions/${reference}`,
-      {
-        headers: {
-          Authorization: config.authToken,
-        },
-        timeout: 15000,
-      }
-    );
-
-    console.log("Verification response:", JSON.stringify(response.data, null, 2));
-
-    const data = response.data;
-    // PayHero 返回结构可能包含 status / transaction_status
-    const rawStatus = data.status || data.transaction_status || "pending";
-    const mappedStatus = mapPayheroStatus(rawStatus);
+    const rawStatus = extractRawStatus(body);
+    const mappedStatus = mapPayheroStatus(rawStatus || "pending");
     const statusInfo = STATUS_MESSAGES[mappedStatus] || STATUS_MESSAGES.pending;
+    const inner = body.data && typeof body.data === "object" ? body.data : {};
 
     const verificationData = {
       success: true,
       paid: mappedStatus === "success",
       status: mappedStatus,
-      message: data.message || statusInfo.message,
+      message: extractMessage(body) || statusInfo.message,
       status_icon: statusInfo.icon,
       status_color: statusInfo.color,
       user_action: statusInfo.userAction,
       reference: reference,
-      amount: data.amount || data.transaction_amount || 0,
+      amount:
+        inner.amount ||
+        inner.transaction_amount ||
+        body.amount ||
+        body.transaction_amount ||
+        0,
       currency: "KES",
-      paid_at: data.paid_at || data.completed_at || null,
-      created_at: data.created_at || null,
-      gateway_response: data.message || data.gateway_response || "",
-      metadata: data.metadata || {},
+      paid_at:
+        inner.paid_at ||
+        inner.completed_at ||
+        body.paid_at ||
+        body.completed_at ||
+        null,
+      created_at: inner.created_at || body.created_at || null,
+      gateway_response:
+        inner.gateway_response || body.gateway_response || extractMessage(body),
+      metadata: inner.metadata || body.metadata || {},
       timestamp: new Date().toISOString(),
     };
 
     res.json(verificationData);
   } catch (error) {
-    console.error("Verification error:", error);
+    console.error("Verification error:", error.message);
 
     if (error.response) {
       if (error.response.status === 404) {
@@ -398,8 +513,7 @@ app.get("/api/verify/:reference", async (req, res) => {
 });
 
 // ============================================================
-// 状态轮询（原 /api/status/:reference）
-// 逻辑与 verify 类似，但返回更多轮询标志
+// Status polling (replaces Paystack /status/:reference)
 // ============================================================
 app.get("/api/status/:reference", async (req, res) => {
   const { reference } = req.params;
@@ -412,29 +526,28 @@ app.get("/api/status/:reference", async (req, res) => {
     });
   }
 
+  const config = getPayheroConfig(appId);
+  if (!config.authToken) {
+    return res.status(500).json({
+      success: false,
+      message: "Payment configuration missing for this tenant",
+    });
+  }
+
   try {
-    const config = getPayheroConfig(appId);
+    const response = await queryPayheroStatus(reference, config);
+    const body = response.data || {};
 
-    const response = await axios.get(
-      `https://backend.payhero.co.ke/api/v2/transactions/${reference}`,
-      {
-        headers: {
-          Authorization: config.authToken,
-        },
-        timeout: 10000,
-      }
-    );
-
-    const data = response.data;
-    const rawStatus = data.status || data.transaction_status || "pending";
-    const mappedStatus = mapPayheroStatus(rawStatus);
+    const rawStatus = extractRawStatus(body);
+    const mappedStatus = mapPayheroStatus(rawStatus || "pending");
     const statusInfo = STATUS_MESSAGES[mappedStatus] || STATUS_MESSAGES.pending;
+    const inner = body.data && typeof body.data === "object" ? body.data : {};
 
     const statusData = {
       success: true,
       paid: mappedStatus === "success",
       status: mappedStatus,
-      message: data.message || statusInfo.message,
+      message: extractMessage(body) || statusInfo.message,
       status_icon: statusInfo.icon,
       status_color: statusInfo.color,
       user_action: statusInfo.userAction,
@@ -444,14 +557,19 @@ app.get("/api/status/:reference", async (req, res) => {
       ),
       is_processing: ["pending", "processing", "queued"].includes(mappedStatus),
       reference: reference,
-      amount: data.amount || data.transaction_amount || 0,
+      amount:
+        inner.amount ||
+        inner.transaction_amount ||
+        body.amount ||
+        body.transaction_amount ||
+        0,
       currency: "KES",
       timestamp: new Date().toISOString(),
     };
 
     res.json(statusData);
   } catch (error) {
-    console.error("Status check error:", error);
+    console.error("Status check error:", error.message);
     res.status(500).json({
       success: false,
       message: "Unable to check payment status",
@@ -462,15 +580,15 @@ app.get("/api/status/:reference", async (req, res) => {
 });
 
 // ============================================================
-// OTP 提交（原 /api/submit-otp）
-// PayHero STK Push 通常不需要 OTP，保留端点以兼容前端
-// 返回一个合理的响应，避免前端报错
+// OTP submission (compatibility endpoint)
+// PayHero STK Push uses phone prompt authorization, not OTP.
+// Return a "processing" response so the frontend keeps polling.
 // ============================================================
 app.post("/api/submit-otp", async (req, res) => {
   const { otp, reference } = req.body;
   const { appId } = req.query;
 
-  console.log("=== OTP SUBMISSION (PayHero 兼容端点) ===");
+  console.log("=== OTP SUBMISSION (PayHero compatibility endpoint) ===");
   console.log("OTP for reference:", reference);
 
   if (!otp || !reference) {
@@ -480,8 +598,6 @@ app.post("/api/submit-otp", async (req, res) => {
     });
   }
 
-  // PayHero STK Push 是手机弹窗授权，不走 OTP 流程。
-  // 这里返回一个"处理中"的响应，让前端继续轮询状态。
   res.json({
     success: true,
     message: "Authorization is handled on your phone. Please wait...",
@@ -493,57 +609,61 @@ app.post("/api/submit-otp", async (req, res) => {
 });
 
 // ============================================================
-// Webhook（PayHero 回调）
-// PayHero 会在支付完成后 POST 到你的 callback URL
-// 注意：需要在 PayHero 后台或发起支付时配置 callback_url
+// Webhook (PayHero callback)
+// PayHero POSTs here after payment completion.
+// Configure PAYHERO_CALLBACK_URL in your environment.
 // ============================================================
-app.post("/api/webhook/payhero", express.json(), async (req, res) => {
+app.post("/api/webhook/payhero", async (req, res) => {
   console.log("=== PAYHERO WEBHOOK ===");
   console.log("Body:", JSON.stringify(req.body, null, 2));
 
-  const body = req.body;
-
-  // PayHero webhook 可能包含 status / reference / external_reference
-  const status = body.status || body.transaction_status;
-  const reference = body.reference || body.CheckoutRequestID;
+  const body = req.body || {};
+  const inner = body.data && typeof body.data === "object" ? body.data : body;
+  const status = inner.status || body.status;
+  const reference =
+    inner.reference ||
+    body.reference ||
+    inner.CheckoutRequestID ||
+    body.CheckoutRequestID;
 
   if (status && String(status).toUpperCase() === "SUCCESS") {
     console.log("Payment successful via webhook:", {
-      reference: reference,
-      amount: body.amount,
-      phone: body.phone_number,
-      external_reference: body.external_reference,
+      reference,
+      amount: inner.amount || body.amount,
+      phone: inner.phone_number || body.phone_number,
+      external_reference: inner.external_reference || body.external_reference,
     });
 
-    // 在这里激活用户 / 更新订单 / 发送通知
-    // 例如：await activateUser(body.external_reference)
+    // TODO: activate user / update order / send notification
+    // await activateUser(inner.external_reference || body.external_reference);
   } else {
     console.log("Webhook event:", status, "for reference:", reference);
   }
 
-  // 始终返回 200，避免 PayHero 重试
+  // Always return 200 so PayHero doesn't retry.
   res.json({ received: true, status: "processed" });
 });
 
-// 保留原 Paystack webhook 路径，避免前端/配置引用失效
-app.post(
-  "/api/webhook/paystack",
-  express.raw({ type: "application/json" }),
-  async (req, res) => {
-    console.log("=== PAYSTACK WEBHOOK (已弃用，请迁移到 /api/webhook/payhero) ===");
-    res.json({ received: true, status: "deprecated" });
-  }
-);
+// Keep old Paystack webhook path so any existing config doesn't break.
+// NOTE: mounted without express.raw because the global express.json()
+// already consumed the body. This endpoint is deprecated anyway.
+app.post("/api/webhook/paystack", async (req, res) => {
+  console.log(
+    "=== PAYSTACK WEBHOOK (deprecated — migrate to /api/webhook/payhero) ==="
+  );
+  res.json({ received: true, status: "deprecated" });
+});
 
 // ============================================================
-// 健康检查 & API 文档（保持原样）
+// Health check & API docs
 // ============================================================
 app.get("/api/health", (req, res) => {
   res.json({
     status: "healthy",
     service: "payment-api",
+    gateway: "payhero",
     timestamp: new Date().toISOString(),
-    version: "1.0.0",
+    version: "1.0.1",
     environment: process.env.NODE_ENV || "development",
   });
 });
@@ -551,7 +671,7 @@ app.get("/api/health", (req, res) => {
 app.get("/api", (req, res) => {
   res.json({
     name: "Payment Processing API (PayHero)",
-    version: "1.0.0",
+    version: "1.0.1",
     endpoints: [
       {
         method: "POST",
@@ -584,6 +704,7 @@ app.get("/api", (req, res) => {
   });
 });
 
+// 404
 app.use((req, res) => {
   res.status(404).json({
     success: false,
@@ -593,6 +714,7 @@ app.use((req, res) => {
   });
 });
 
+// Error handling middleware
 app.use((err, req, res, next) => {
   console.error("Server error:", err);
   res.status(500).json({
